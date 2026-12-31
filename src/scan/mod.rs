@@ -26,6 +26,8 @@ pub struct Config {
     pub default_streaming_produces: Option<Vec<String>>,
     pub default_streaming_consumes: Option<Vec<String>>,
     pub servers: Vec<String>,
+    /// Path prefix of all resources, `None` when they are served from the root.
+    pub context_root: Option<String>,
     pub info_title: Option<String>,
     pub info_version: Option<String>,
 }

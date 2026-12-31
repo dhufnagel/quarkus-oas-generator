@@ -177,6 +177,14 @@ fn read_properties(path: &Path, profile: &str) -> Result<HashMap<String, String>
     Ok(plain)
 }
 
+/// Whether the `quarkus.platform.version` property of the pom names a 4.x version.
+fn uses_quarkus_4(pom: &Path) -> Result<bool, String> {
+    let text = std::fs::read_to_string(pom).map_err(|e| format!("{}: {e}", pom.display()))?;
+    Ok(text
+        .split_once("<quarkus.platform.version>")
+        .is_some_and(|(_, version)| version.trim_start().starts_with("4.")))
+}
+
 /// `<version>` and `<artifactId>` of the project itself (not of the parent).
 fn read_pom(path: &Path) -> Result<(String, String), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -241,12 +249,16 @@ struct Settings {
     scheme_name: String,
     title: String,
     version: String,
+    auto_tag: bool,
+    /// Root path of the health endpoints when they are part of the document.
+    health_root: Option<String>,
 }
 
 fn settings(
     props: &HashMap<String, String>,
     artifact: &str,
     pom_version: &str,
+    quarkus_4: bool,
 ) -> Result<Settings, String> {
     let mut errors = Vec::new();
     let mut names: Vec<&String> = props.keys().collect();
@@ -270,11 +282,30 @@ fn settings(
         }
     }
     let get = |k: &str| props.get(&format!("{OPENAPI_PREFIX}{k}")).cloned();
-    if get("auto-add-tags").as_deref() != Some("false") {
-        errors.push(format!("{OPENAPI_PREFIX}auto-add-tags must be false"));
+    // without the setting Quarkus 3 adds the server to the stored document, Quarkus 4 only at runtime
+    match get("auto-add-server").as_deref() {
+        Some("false") => {}
+        None if quarkus_4 => {}
+        _ => errors.push(format!("{OPENAPI_PREFIX}auto-add-server must be false")),
     }
-    if get("auto-add-server").as_deref() != Some("false") {
-        errors.push(format!("{OPENAPI_PREFIX}auto-add-server must be false"));
+    let health = props
+        .get("quarkus.smallrye-health.openapi.included")
+        .is_some_and(|v| v == "true");
+    if health {
+        for k in [
+            "quarkus.http.non-application-root-path",
+            "quarkus.management.enabled",
+            "quarkus.smallrye-health.root-path",
+            "quarkus.smallrye-health.liveness-path",
+            "quarkus.smallrye-health.readiness-path",
+            "quarkus.smallrye-health.startup-path",
+        ] {
+            if props.contains_key(k) {
+                errors.push(format!(
+                    "{k} is not supported with quarkus.smallrye-health.openapi.included"
+                ));
+            }
+        }
     }
     if !errors.is_empty() {
         return Err(errors.join("\n"));
@@ -320,7 +351,11 @@ fn settings(
         }),
         Some(other) => return Err(format!("security scheme {other} is not supported")),
     };
+    let path = |k: &str| props.get(k).map(String::as_str).unwrap_or("");
+    let http_root = path("quarkus.http.root-path");
+    let context_root = scan::jaxrs::create_path(&[http_root, path("quarkus.rest.path")]);
     let mut cfg = scan::Config {
+        context_root: Some(context_root).filter(|p| p != "/"),
         operation_id_strategy: strategy,
         scan_profiles: list(get("scan-profiles")),
         scan_exclude_profiles: list(get("scan-exclude-profiles")),
@@ -351,6 +386,8 @@ fn settings(
         scheme_name,
         title: format!("{name} API"),
         version,
+        auto_tag: get("auto-add-tags").as_deref() != Some("false"),
+        health_root: health.then(|| scan::jaxrs::create_path(&[http_root, "q"])),
     })
 }
 
@@ -368,8 +405,9 @@ fn run() -> Result<(), String> {
         &project.join("src/main/resources/application.properties"),
         &args.profile,
     )?;
-    let (artifact, pom_version) = read_pom(&project.join("pom.xml"))?;
-    let s = settings(&props, &artifact, &pom_version)?;
+    let pom = project.join("pom.xml");
+    let (artifact, pom_version) = read_pom(&pom)?;
+    let s = settings(&props, &artifact, &pom_version, uses_quarkus_4(&pom)?)?;
     let out_dir = match (&args.out, &s.store_dir) {
         (Some(o), _) => o.clone(),
         (None, Some(d)) => project.join(d),
@@ -382,6 +420,10 @@ fn run() -> Result<(), String> {
     };
 
     let mut idx = index::Index::load(&[project.join("src/main/java")], &[])?;
+    let profiles: Vec<&str> = args.profile.split(',').map(str::trim).collect();
+    for class in quarkus::excluded_classes(&idx, &profiles)? {
+        idx.remove_class(class);
+    }
     let extra = indexed_jdk_types(&idx);
     idx.add_extra(&extra);
     let mut ctx = scan::Ctx::new(&idx, &s.cfg);
@@ -435,8 +477,12 @@ fn run() -> Result<(), String> {
         }
     }
 
-    // Quarkus filters (sorted by class name: OperationFilter, SecurityConfigFilter), then DefaultInfoFilter
-    quarkus::operation_filter(&idx, &openapi, &refs, &s.scheme_name);
+    // Quarkus filters (sorted by class name: HealthOpenAPIFilter, OperationFilter, SecurityConfigFilter), then
+    // DefaultInfoFilter
+    if let Some(root) = &s.health_root {
+        quarkus::health_filter(&openapi, root);
+    }
+    quarkus::operation_filter(&idx, &openapi, &refs, &s.scheme_name, s.auto_tag);
     if let Some(scheme) = &s.scheme {
         quarkus::security_config_filter(&openapi, scheme);
     }
