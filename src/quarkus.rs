@@ -1,9 +1,9 @@
 //! What quarkus-smallrye-openapi adds on top of SmallRye: operation summaries, security requirements with
 //! 401/403 responses, 400 responses for bodies, the configured security scheme and the default info.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
-use crate::index::{ClassId, Index, MethodId, Target};
+use crate::index::{Anno, ClassId, Index, MethodId, Target};
 use crate::model::{self, M, MK, V};
 use crate::scan::jaxrs::{METHOD_REF_EXT, MethodRefs};
 use crate::scan::params::is_http_method;
@@ -19,6 +19,11 @@ pub struct SecurityScheme {
 const AUTHENTICATED: &str = "io.quarkus.security.Authenticated";
 const PERMISSIONS_ALLOWED: &str = "io.quarkus.security.PermissionsAllowed";
 const ROLES_ALLOWED: &str = "jakarta.annotation.security.RolesAllowed";
+const AUTHORIZATION_POLICY: &str = "io.quarkus.vertx.http.security.AuthorizationPolicy";
+const IF_BUILD_PROFILE: &str = "io.quarkus.arc.profile.IfBuildProfile";
+const UNLESS_BUILD_PROFILE: &str = "io.quarkus.arc.profile.UnlessBuildProfile";
+const IF_BUILD_PROPERTY: &str = "io.quarkus.arc.properties.IfBuildProperty";
+const UNLESS_BUILD_PROPERTY: &str = "io.quarkus.arc.properties.UnlessBuildProperty";
 const SECURITY_REQUIREMENT: &str =
     "org.eclipse.microprofile.openapi.annotations.security.SecurityRequirement";
 
@@ -76,16 +81,17 @@ fn has_security_requirement(idx: &Index, m: MethodId) -> bool {
             .any(|a| a.name == SECURITY_REQUIREMENT)
 }
 
-/// Method references (resource class, method) with a security annotation, as Quarkus' `getMethods`.
-fn secured_methods(idx: &Index, annotation: &str) -> HashSet<(ClassId, MethodId)> {
-    let mut out = HashSet::new();
-    for (target, _) in idx.annotations(annotation) {
+/// Method references (resource class, method) with a security annotation and its values, as Quarkus' `getMethods`.
+fn secured_methods(idx: &Index, annotation: &str) -> HashMap<(ClassId, MethodId), Vec<String>> {
+    let mut out = HashMap::new();
+    for (target, anno) in idx.annotations(annotation) {
+        let values = anno.string_array("value").unwrap_or_default();
         match target {
             Target::Method(m) => {
                 if let Some(http) = find_http_method(idx, m)
                     && !has_security_requirement(idx, m)
                 {
-                    out.insert((m.class, http));
+                    out.entry((m.class, http)).or_insert(values);
                 }
             }
             Target::Class(c) => {
@@ -104,7 +110,7 @@ fn secured_methods(idx: &Index, annotation: &str) -> HashSet<(ClassId, MethodId)
                         } else {
                             c
                         };
-                        out.insert((resource, m));
+                        out.entry((resource, m)).or_insert_with(|| values.clone());
                     }
                 }
             }
@@ -255,10 +261,21 @@ fn is_file_schema(openapi: &M, s: &M) -> bool {
 }
 
 /// `OperationFilter.filterOpenAPI`.
-pub fn operation_filter(idx: &Index, openapi: &M, refs: &MethodRefs, default_scheme: &str) {
-    let mut authorized = secured_methods(idx, PERMISSIONS_ALLOWED);
-    authorized.extend(secured_methods(idx, ROLES_ALLOWED));
-    let authenticated = secured_methods(idx, AUTHENTICATED);
+///
+/// The roles are listed as scopes of every scheme type, which OpenAPI 3.1 allows.
+pub fn operation_filter(
+    idx: &Index,
+    openapi: &M,
+    refs: &MethodRefs,
+    default_scheme: &str,
+    auto_tag: bool,
+) {
+    let mut secured = secured_methods(idx, ROLES_ALLOWED);
+    for annotation in [PERMISSIONS_ALLOWED, AUTHORIZATION_POLICY, AUTHENTICATED] {
+        for method in secured_methods(idx, annotation).into_keys() {
+            secured.entry(method).or_default();
+        }
+    }
     let scheme_name = model::get_obj(openapi, "components")
         .and_then(|c| model::get_map(&c, "securitySchemes"))
         .and_then(|m| m.keys().next().cloned())
@@ -276,9 +293,14 @@ pub fn operation_filter(idx: &Index, openapi: &M, refs: &MethodRefs, default_sch
                 V::Str(capitalize(&split_camel_case(&idx.method(m).name))),
             );
         }
-        if authorized.contains(&(class, m)) || authenticated.contains(&(class, m)) {
+        if known && auto_tag && model::get_list(&op, "tags").is_none_or(|t| t.is_empty()) {
+            let tag = split_camel_case(&idx.classes[class].simple_name);
+            model::add_list(&op, "tags", V::Str(tag));
+        }
+        if let Some(roles) = secured.get(&(class, m)) {
             let req = model::new(MK::SecurityRequirement);
-            model::set_v(&req, &scheme_name, V::List(Vec::new()));
+            let scopes = roles.iter().cloned().map(V::Str).collect();
+            model::set_v(&req, &scheme_name, V::List(scopes));
             model::add_list(&op, "security", V::Obj(req));
             let responses = model::get_obj(&op, "responses").unwrap();
             if model::entry(&responses, "401").is_none() {
@@ -339,16 +361,160 @@ pub fn operation_filter(idx: &Index, openapi: &M, refs: &MethodRefs, default_sch
     }
 }
 
+/// Classes that ArC leaves out of the build because of `@IfBuildProfile` and `@UnlessBuildProfile`.
+pub fn excluded_classes(idx: &Index, profiles: &[&str]) -> Result<Vec<ClassId>, String> {
+    // `value`, `allOf` and `anyOf` are combined, each one that is not given matches
+    let matches = |a: &Anno| {
+        let active = |p: &String| profiles.contains(&p.as_str());
+        a.str("value")
+            .filter(|p| !p.is_empty())
+            .is_none_or(|p| active(&p))
+            && a.string_array("allOf").is_none_or(|l| l.iter().all(active))
+            && a.string_array("anyOf")
+                .is_none_or(|l| l.is_empty() || l.iter().any(active))
+    };
+    let mut excluded = Vec::new();
+    for (id, class) in idx.classes.iter().enumerate() {
+        for property in [IF_BUILD_PROPERTY, UNLESS_BUILD_PROPERTY] {
+            if class.annotation(property).is_some() {
+                return Err(format!("@{property} is not supported ({})", class.name));
+            }
+        }
+        if class
+            .annotation(IF_BUILD_PROFILE)
+            .is_some_and(|a| !matches(a))
+            || class.annotation(UNLESS_BUILD_PROFILE).is_some_and(matches)
+        {
+            excluded.push(id);
+        }
+    }
+    Ok(excluded)
+}
+
+/// `HealthOpenAPIFilter` of quarkus-smallrye-health with its default paths below `non_application_root`.
+pub fn health_filter(openapi: &M, non_application_root: &str) {
+    const TAG: &str = "MicroProfile Health";
+    let string = |s: &str| V::Str(s.into());
+    let typed = |t: &str| {
+        let s = model::schema();
+        model::set_type(&s, Some(t));
+        s
+    };
+    let status = || {
+        let s = typed("string");
+        model::set_v(&s, "enum", V::List(vec![string("UP"), string("DOWN")]));
+        s
+    };
+
+    let checks = typed("array");
+    model::set_v(&checks, "items", V::Obj(model::schema_ref("HealthCheck")));
+    let response = typed("object");
+    model::add_property(&response, "checks", checks);
+    model::add_property(&response, "status", status());
+
+    let data = typed("object");
+    model::add_type(&data, "null");
+    let check = typed("object");
+    model::add_property(&check, "data", data);
+    model::add_property(&check, "name", typed("string"));
+    model::add_property(&check, "status", status());
+
+    let components = child(openapi, "components", MK::Components);
+    model::put_map(&components, "schemas", "HealthResponse", V::Obj(response));
+    model::put_map(&components, "schemas", "HealthCheck", V::Obj(check));
+
+    let tag = model::new(MK::Tag);
+    model::set_v(&tag, "name", string(TAG));
+    model::set_v(
+        &tag,
+        "description",
+        string("Check the health of the application"),
+    );
+    model::add_list(openapi, "tags", V::Obj(tag));
+
+    // path below the root, description and summary of the path, then description, id and summary of the operation
+    let endpoints = [
+        [
+            "health",
+            "MicroProfile Health Endpoint",
+            "MicroProfile Health provides a way for your application to distribute information about its \
+             healthiness state to state whether or not it is able to function properly",
+            "Check the health of the application",
+            "microprofile_health_root",
+            "An aggregated view of the Liveness, Readiness and Startup of this application",
+        ],
+        [
+            "health/live",
+            "MicroProfile Health - Liveness Endpoint",
+            "Liveness checks are utilized to tell whether the application should be restarted",
+            "Check the liveness of the application",
+            "microprofile_health_liveness",
+            "The Liveness check of this application",
+        ],
+        [
+            "health/ready",
+            "MicroProfile Health - Readiness Endpoint",
+            "Readiness checks are used to tell whether the application is able to process requests",
+            "Check the readiness of the application",
+            "microprofile_health_readiness",
+            "The Readiness check of this application",
+        ],
+        [
+            "health/started",
+            "MicroProfile Health - Startup Endpoint",
+            "Startup checks are an used to tell when the application has started",
+            "Check the startup of the application",
+            "microprofile_health_startup",
+            "The Startup check of this application",
+        ],
+    ];
+    let paths = child(openapi, "paths", MK::Paths);
+    for [path, title, purpose, description, id, summary] in endpoints {
+        let responses = model::new(MK::APIResponses);
+        for (status, reason) in [
+            ("200", "OK"),
+            ("503", "Service Unavailable"),
+            ("500", "Internal Server Error"),
+        ] {
+            let media_type = model::new(MK::MediaType);
+            model::set_v(
+                &media_type,
+                "schema",
+                V::Obj(model::schema_ref("HealthResponse")),
+            );
+            let content = model::new(MK::Content);
+            model::put_entry(&content, "application/json", media_type);
+            let response = model::new(MK::APIResponse);
+            model::set_v(&response, "description", string(reason));
+            model::set_v(&response, "content", V::Obj(content));
+            model::put_entry(&responses, status, response);
+        }
+        let operation = model::new(MK::Operation);
+        model::set_v(&operation, "operationId", string(id));
+        model::set_v(&operation, "description", string(description));
+        model::set_v(&operation, "tags", V::List(vec![string(TAG)]));
+        model::set_v(&operation, "summary", string(summary));
+        model::set_v(&operation, "responses", V::Obj(responses));
+        let item = model::new(MK::PathItem);
+        model::set_v(&item, "description", string(title));
+        model::set_v(&item, "summary", string(purpose));
+        model::set_v(&item, "get", V::Obj(operation));
+        model::put_entry(&paths, &format!("{non_application_root}/{path}"), item);
+    }
+}
+
+/// The model object at `key`, created when it is missing.
+fn child(parent: &M, key: &str, kind: MK) -> M {
+    model::get_obj(parent, key).unwrap_or_else(|| {
+        let c = model::new(kind);
+        model::set_v(parent, key, V::Obj(c.clone()));
+        c
+    })
+}
+
 /// `SecurityConfigFilter`.
 pub fn security_config_filter(openapi: &M, s: &SecurityScheme) {
-    let components = match model::get_obj(openapi, "components") {
-        Some(c) => c,
-        None => {
-            let c = model::new(MK::Components);
-            model::set_v(openapi, "components", V::Obj(c.clone()));
-            c
-        }
-    };
+    let components = child(openapi, "components", MK::Components);
     let scheme = model::new(MK::SecurityScheme);
     model::set_v(&scheme, "description", V::Str(s.description.clone()));
     model::set_v(&scheme, "type", V::Str(s.scheme_type.clone()));
@@ -363,14 +529,7 @@ pub fn security_config_filter(openapi: &M, s: &SecurityScheme) {
 
 /// `DefaultInfoFilter`.
 pub fn default_info_filter(openapi: &M, title: &str, version: &str) {
-    let info = match model::get_obj(openapi, "info") {
-        Some(i) => i,
-        None => {
-            let i = model::new(MK::Info);
-            model::set_v(openapi, "info", V::Obj(i.clone()));
-            i
-        }
-    };
+    let info = child(openapi, "info", MK::Info);
     if !model::has(&info, "title") {
         model::set_v(&info, "title", V::Str(title.into()));
     }

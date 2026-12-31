@@ -203,6 +203,15 @@ const JAVA_LANG: &[&str] = &[
     "Readable",
 ];
 
+/// Library classes that Quarkus indexes because REST types refer to them, reduced to the members SmallRye reads,
+/// in the order of the class file.
+const LIBRARY_SOURCES: &[&str] = &[
+    include_str!("library/jackson2/JsonNode.java"),
+    include_str!("library/jackson2/JsonNodeType.java"),
+    include_str!("library/jackson3/JsonNode.java"),
+    include_str!("library/jackson3/JsonNodeType.java"),
+];
+
 impl Index {
     pub fn load(roots: &[PathBuf], extra: &[&str]) -> Result<Index, String> {
         let mut files = Vec::new();
@@ -213,6 +222,10 @@ impl Index {
         for f in &files {
             let src = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
             let cu = crate::java::parse(&src).map_err(|e| format!("{}: {e}", f.display()))?;
+            units.push(Unit { cu });
+        }
+        for src in LIBRARY_SOURCES {
+            let cu = crate::java::parse(src).map_err(|e| format!("library class: {e}"))?;
             units.push(Unit { cu });
         }
         let mut index = Index {
@@ -297,6 +310,17 @@ impl Index {
     /// Adds classes from outside the sources that the index should report as present.
     pub fn add_extra(&mut self, names: &[String]) {
         self.extra.extend(names.iter().cloned());
+    }
+
+    /// Makes the index behave as if the class did not exist. The other class ids stay valid.
+    pub fn remove_class(&mut self, id: ClassId) {
+        let class = &mut self.classes[id];
+        self.by_name.remove(&class.name);
+        class.super_type = None;
+        class.interfaces.clear();
+        class.annotations.clear();
+        class.fields.clear();
+        class.methods.clear();
     }
 
     pub fn id(&self, name: &str) -> Option<ClassId> {

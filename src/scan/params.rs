@@ -104,6 +104,8 @@ struct ParamContext {
     target: Option<Target>,
     target_type: Option<Type>,
     default_value: Option<V>,
+    /// `@Parameter(hidden = true)`
+    hidden: bool,
 }
 
 type Key = (Option<String>, Option<&'static str>, Option<&'static str>);
@@ -282,7 +284,7 @@ impl ParamProc {
         overridden_only: bool,
     ) {
         if a.name == PARAMETER {
-            ctx.unsupported("@Parameter is not supported".into());
+            self.read_openapi_parameter(ctx, a, target);
             return;
         }
         let Some(fp) = framework_param(&a.name) else {
@@ -318,6 +320,24 @@ impl ParamProc {
                 self.read_parameters_inherited(ctx, bean, overridden_only);
                 ctx.resolver_stack.pop();
             }
+        }
+    }
+
+    /// `@Parameter`, limited to `hidden` on parameters that also have a REST annotation. Those are read first.
+    fn read_openapi_parameter(&mut self, ctx: &mut Ctx, a: &Anno, target: Target) {
+        if let Some((member, _)) = a.values.iter().find(|(k, _)| k != "hidden") {
+            ctx.unsupported(format!("@Parameter({member}) is not supported"));
+            return;
+        }
+        let context = self
+            .params
+            .values_mut()
+            .find(|c| same_target(c, target, None) && c.location.is_some());
+        match context {
+            Some(c) => c.hidden = a.bool("hidden") == Some(true),
+            None => ctx.unsupported(
+                "@Parameter is only supported on path, query, header and cookie parameters".into(),
+            ),
         }
     }
 
@@ -394,6 +414,7 @@ impl ParamProc {
                         target: None,
                         target_type: None,
                         default_value: None,
+                        hidden: false,
                     },
                 );
                 (id, true)
@@ -455,7 +476,7 @@ impl ParamProc {
         if c.location == Some("path") {
             model::set_v(&p, "required", V::Bool(true));
         }
-        if self.is_ignored(ctx, &p) {
+        if c.hidden || self.is_ignored(ctx, &p) {
             return None;
         }
         if !model::has(&p, "style")
@@ -656,6 +677,7 @@ impl ParamProc {
                     target: Some(Target::Param(self.method, i)),
                     target_type: Some(p.ty.clone()),
                     default_value: None,
+                    hidden: false,
                 });
             }
         }

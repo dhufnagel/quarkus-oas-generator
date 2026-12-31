@@ -18,6 +18,7 @@ const EXTENSION: &str = "org.eclipse.microprofile.openapi.annotations.extensions
 const EXTENSIONS: &str = "org.eclipse.microprofile.openapi.annotations.extensions.Extensions";
 const PRODUCES: &str = "jakarta.ws.rs.Produces";
 const CONSUMES: &str = "jakarta.ws.rs.Consumes";
+const APPLICATION_PATH: &str = "jakarta.ws.rs.ApplicationPath";
 pub const METHOD_REF_EXT: &str = "x-quarkus-openapi-method-ref";
 
 /// HTTP methods in `PathItem.HttpMethod` order (the order of `JaxRsConstants.HTTP_METHOD_ANNOTATIONS`).
@@ -37,6 +38,13 @@ pub type MethodRefs = Vec<(ClassId, MethodId)>;
 pub fn scan(ctx: &mut Ctx, refs: &mut MethodRefs) {
     ctx.jaxrs_active = true;
     let idx = ctx.idx;
+    if idx
+        .classes
+        .iter()
+        .any(|c| c.annotation(APPLICATION_PATH).is_some())
+    {
+        ctx.unsupported("@ApplicationPath is not supported".into());
+    }
     let mut resources: Vec<ClassId> = (0..idx.classes.len())
         .filter(|c| {
             let ci = &idx.classes[*c];
@@ -473,7 +481,10 @@ fn process_resource_method(
     model::set_v(&path_item, http, V::Obj(op));
 
     let paths = rp.full_operation_paths();
-    let path = create_path(&["", "", paths.first().map(|s| s.as_str()).unwrap_or("")]);
+    let path = create_path(&[
+        ctx.cfg.context_root.as_deref().unwrap_or(""),
+        paths.first().map(|s| s.as_str()).unwrap_or(""),
+    ]);
     let paths_model = match model::get_obj(&ctx.openapi, "paths") {
         Some(p) => p,
         None => {
@@ -511,7 +522,7 @@ fn save_operation_id(ctx: &mut Ctx, id: &str, class: ClassId, m: MethodId) {
     }
 }
 
-fn create_path(segments: &[&str]) -> String {
+pub fn create_path(segments: &[&str]) -> String {
     let mut b = String::new();
     for s in segments {
         let s = s.strip_prefix('/').unwrap_or(s);
